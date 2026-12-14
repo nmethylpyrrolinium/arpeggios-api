@@ -1,23 +1,20 @@
 // GET /api/clashroyale
-// Returns current trophies, deck, and recent battles. Routed through
-// RoyaleAPI's proxy (proxy.royaleapi.dev) rather than the official API
-// directly, because Supercell's key is IP-locked and Vercel functions
-// don't run on a fixed outbound IP.
+// Returns trophies, deck (with card art), and recent battles.
+// Routed through RoyaleAPI's proxy since Vercel has no fixed
+// outbound IP for Supercell's IP-locked keys.
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', 'https://nmethylpyrrolinium.github.io');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   if (req.method === 'OPTIONS') return res.status(204).end();
 
+  const { CLASH_API_KEY, CLASH_PLAYER_TAG } = process.env;
+
   try {
-    const { CLASH_API_KEY, CLASH_PLAYER_TAG } = process.env;
     const rawTag = CLASH_PLAYER_TAG.startsWith('#') ? CLASH_PLAYER_TAG.slice(1) : CLASH_PLAYER_TAG;
     const encodedTag = `%23${rawTag}`;
     const base = 'https://proxy.royaleapi.dev/v1';
-    const headers = {
-      Authorization: `Bearer ${CLASH_API_KEY}`,
-      Accept: 'application/json'
-    };
+    const headers = { Authorization: `Bearer ${CLASH_API_KEY}`, Accept: 'application/json' };
 
     const [playerRes, battleRes] = await Promise.all([
       fetch(`${base}/players/${encodedTag}`, { headers }),
@@ -27,11 +24,7 @@ export default async function handler(req, res) {
     if (!playerRes.ok) {
       return res.status(playerRes.status).json({
         error: `Clash Royale API returned ${playerRes.status}`,
-        debug: {
-          tagUsedRaw: CLASH_PLAYER_TAG,
-          tagUsedEncoded: encodedTag,
-          urlHit: `${base}/players/${encodedTag}`
-        }
+        debug: { tagUsedRaw: CLASH_PLAYER_TAG, tagUsedEncoded: encodedTag, urlHit: `${base}/players/${encodedTag}` }
       });
     }
 
@@ -47,11 +40,17 @@ export default async function handler(req, res) {
         bestTrophies: player.bestTrophies,
         level: player.expLevel,
         arena: player.arena?.name || '',
+        arenaIcon: player.arena?.iconUrls?.icon || null,
         wins: player.wins,
         losses: player.losses,
+        clan: player.clan?.name || null,
         deck: (player.currentDeck || []).map(card => ({
           name: card.name,
           level: card.level,
+          iconUrl: card.iconUrls?.medium || null
+        })),
+        supportCards: (player.currentDeckSupportCards || []).map(card => ({
+          name: card.name,
           iconUrl: card.iconUrls?.medium || null
         }))
       },
@@ -59,8 +58,10 @@ export default async function handler(req, res) {
         timestamp: battle.battleTime,
         type: battle.type,
         opponent: battle.opponent?.[0]?.name || 'Unknown',
+        opponentCrest: battle.opponent?.[0]?.clan?.badgeId || null,
         crownsFor: battle.team?.[0]?.crowns ?? 0,
-        crownsAgainst: battle.opponent?.[0]?.crowns ?? 0
+        crownsAgainst: battle.opponent?.[0]?.crowns ?? 0,
+        won: (battle.team?.[0]?.crowns ?? 0) > (battle.opponent?.[0]?.crowns ?? 0)
       })),
       timestamp: new Date().toISOString()
     });
