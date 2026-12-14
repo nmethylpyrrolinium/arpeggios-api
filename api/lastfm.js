@@ -1,96 +1,129 @@
 // GET /api/lastfm
-// Returns currently-playing (if any), recent tracks, weekly top
-// tracks, and weekly top artist — all from Last.fm's public API.
+// Kept at this path so the portfolio front end needs no changes, but the data
+// now comes from ListenBrainz (free, public, no API key). Last.fm made its
+// read API Pro-only on 1 Dec 2026.
+//
+// Returns: currently playing (if any), recent listens, weekly top tracks and
+// weekly top artist, in the same shape the old Last.fm handler used.
+//
+// Vercel env var:  LISTENBRAINZ_USERNAME   (falls back to LASTFM_USERNAME)
+
+const LB = 'https://api.listenbrainz.org/1';
+const UA = 'arpeggios-portfolio/1.0 (https://nmethylpyrrolinium.github.io/arpeggios)';
+
+async function lb(path) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 8000);
+  try {
+    return await fetch(`${LB}${path}`, {
+      headers: { 'User-Agent': UA, Accept: 'application/json' },
+      signal: ctl.signal
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ListenBrainz stats return 204 (no body) until they have been computed.
+async function jsonOrNull(r) {
+  if (!r.ok || r.status === 204) return null;
+  try { return await r.json(); } catch { return null; }
+}
+
+function cover(meta) {
+  const mbid =
+    meta?.mbid_mapping?.caa_release_mbid ||
+    meta?.additional_info?.release_mbid ||
+    null;
+  return mbid ? `https://coverartarchive.org/release/${mbid}/front-500` : null;
+}
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', 'https://nmethylpyrrolinium.github.io');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   if (req.method === 'OPTIONS') return res.status(204).end();
 
-  const { LASTFM_API_KEY, LASTFM_USERNAME } = process.env;
-
-  if (!LASTFM_API_KEY || !LASTFM_USERNAME) {
+  const user = process.env.LISTENBRAINZ_USERNAME || process.env.LASTFM_USERNAME;
+  if (!user) {
     return res.status(500).json({
-      error: 'Missing LASTFM_API_KEY or LASTFM_USERNAME environment variable',
-      debug: { hasKey: Boolean(LASTFM_API_KEY), hasUsername: Boolean(LASTFM_USERNAME) }
+      error: 'Missing LISTENBRAINZ_USERNAME environment variable',
+      debug: { hasUsername: false }
     });
   }
-
-  const base = 'https://ws.audioscrobbler.com/2.0/';
-  const common = `user=${encodeURIComponent(LASTFM_USERNAME)}&api_key=${LASTFM_API_KEY}&format=json`;
+  const u = encodeURIComponent(user);
 
   try {
-    const [recentRes, topTracksRes, topArtistsRes] = await Promise.all([
-      fetch(`${base}?method=user.getrecenttracks&${common}&limit=6`),
-      fetch(`${base}?method=user.gettoptracks&${common}&period=7day&limit=5`),
-      fetch(`${base}?method=user.gettopartists&${common}&period=7day&limit=1`)
+    const [nowRes, listensRes, topTracksRes, topArtistsRes] = await Promise.all([
+      lb(`/user/${u}/playing-now`),
+      lb(`/user/${u}/listens?count=6`),
+      lb(`/stats/user/${u}/recordings?range=this_week&count=5`),
+      lb(`/stats/user/${u}/artists?range=this_week&count=1`)
     ]);
 
-    if (!recentRes.ok) {
-      const body = await recentRes.text();
-      return res.status(recentRes.status).json({
-        error: `Last.fm API returned ${recentRes.status}`,
-        debug: { username: LASTFM_USERNAME, body: body.slice(0, 300) }
+    if (!listensRes.ok) {
+      const body = await listensRes.text();
+      return res.status(listensRes.status === 404 ? 404 : 502).json({
+        error: listensRes.status === 404
+          ? `ListenBrainz user "${user}" not found`
+          : `ListenBrainz API returned ${listensRes.status}`,
+        debug: { username: user, body: body.slice(0, 300) }
       });
     }
 
-    const recentData = await recentRes.json();
+    const nowData = await jsonOrNull(nowRes);
+    const listensData = await jsonOrNull(listensRes);
+    const topTracksData = await jsonOrNull(topTracksRes);
+    const topArtistsData = await jsonOrNull(topArtistsRes);
 
-    // Last.fm can answer with a JSON-level error (e.g. private listening data,
-    // unknown user). Surface it instead of showing "Nothing playing".
-    if (recentData?.error) {
-      return res.status(502).json({
-        error: `Last.fm error ${recentData.error}: ${recentData.message || 'unknown'}`,
-        debug: { username: LASTFM_USERNAME }
-      });
-    }
-    const tracks = recentData?.recenttracks?.track || [];
+    const nowListen = nowData?.payload?.listens?.[0] || null;
+    const listens = listensData?.payload?.listens || [];
 
-    const topTracksData = topTracksRes.ok ? await topTracksRes.json() : null;
-    const topArtistsData = topArtistsRes.ok ? await topArtistsRes.json() : null;
+    res.setHeader('Cache-Control', 's-maxage=15, stale-while-revalidate=30');
 
-    if (tracks.length === 0) {
-      res.setHeader('Cache-Control', 's-maxage=15, stale-while-revalidate');
+    if (!nowListen && listens.length === 0) {
       return res.status(200).json({
-        source: 'lastfm',
+        source: 'listenbrainz',
         playing: false,
-        debug: { username: LASTFM_USERNAME, rawTrackCount: 0 },
+        debug: { username: user, listenCount: 0 },
         timestamp: new Date().toISOString()
       });
     }
 
-    const [latest, ...rest] = tracks;
-    const isNowPlaying = latest['@attr']?.nowplaying === 'true';
+    const playing = Boolean(nowListen);
+    const main = nowListen || listens[0];
+    const m = main.track_metadata || {};
+    const recentSource = playing ? listens : listens.slice(1);
 
-    res.setHeader('Cache-Control', 's-maxage=15, stale-while-revalidate');
-    res.status(200).json({
-      source: 'lastfm',
-      playing: isNowPlaying,
+    return res.status(200).json({
+      source: 'listenbrainz',
+      playing,
       track: {
-        name: latest.name,
-        artist: latest.artist?.['#text'] || '',
-        album: latest.album?.['#text'] || '',
-        albumArt: latest.image?.find(img => img.size === 'extralarge')?.['#text'] || null,
-        playedAt: latest.date?.uts ? new Date(Number(latest.date.uts) * 1000).toISOString() : null
+        name: m.track_name || '',
+        artist: m.artist_name || '',
+        album: m.release_name || '',
+        albumArt: cover(m),
+        playedAt: !playing && main.listened_at
+          ? new Date(Number(main.listened_at) * 1000).toISOString()
+          : null
       },
-      recent: rest.slice(0, 5).map(track => ({
-        name: track.name,
-        artist: track.artist?.['#text'] || ''
+      recent: recentSource.slice(0, 5).map(l => ({
+        name: l.track_metadata?.track_name || '',
+        artist: l.track_metadata?.artist_name || ''
       })),
-      topTracks: (topTracksData?.toptracks?.track || []).map(track => ({
-        name: track.name,
-        artist: track.artist?.name || '',
-        playcount: track.playcount
+      topTracks: (topTracksData?.payload?.recordings || []).map(r => ({
+        name: r.track_name,
+        artist: r.artist_name || '',
+        playcount: String(r.listen_count ?? '')
       })),
-      topArtist: topArtistsData?.topartists?.artist?.[0]
+      topArtist: topArtistsData?.payload?.artists?.[0]
         ? {
-            name: topArtistsData.topartists.artist[0].name,
-            playcount: topArtistsData.topartists.artist[0].playcount
+            name: topArtistsData.payload.artists[0].artist_name,
+            playcount: String(topArtistsData.payload.artists[0].listen_count ?? '')
           }
         : null,
       timestamp: new Date().toISOString()
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    return res.status(500).json({ error: error.name === 'AbortError' ? 'ListenBrainz timed out' : error.message });
   }
 }
